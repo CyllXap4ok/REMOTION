@@ -9,7 +9,10 @@ The window can work in two modes:
 
 from __future__ import annotations
 
+import threading
 import time
+
+from . import firewall
 
 
 def qr_pil(payload: str, size: int = 260):
@@ -37,6 +40,8 @@ class ServerWindow:
         self.tray = None
         self._closing = False
         self._log_count = -1
+        self._fw_checked = False
+        self._fw_worker = False
         self._tk = tk
 
         root = tk.Tk()
@@ -81,6 +86,10 @@ class ServerWindow:
         self.ttl_lbl = ttk.Label(left, text="", foreground="#9fb0c7")
         self.ttl_lbl.pack(pady=(0, 6))
         ttk.Button(left, text="Обновить код", command=lambda: self.server.pairing.rotate()).pack(fill="x")
+        self.fw_lbl = ttk.Label(left, text="Брандмауэр: проверка…", foreground="#9fb0c7", wraplength=230)
+        self.fw_lbl.pack(anchor="w", pady=(10, 2))
+        self.fw_btn = ttk.Button(left, text="Открыть порт в брандмауэре", command=self._request_firewall)
+        self.fw_btn.pack(fill="x")
 
         right = ttk.Frame(body, padding=(16, 0, 0, 0))
         right.pack(side="left", fill="both", expand=True)
@@ -183,6 +192,66 @@ class ServerWindow:
         except Exception:
             pass
 
+    def _set_fw_label(self, text: str, color: str = "#9fb0c7"):
+        try:
+            self.fw_lbl.configure(text=text, foreground=color)
+        except Exception:
+            pass
+
+    def _check_firewall_async(self):
+        if self._fw_checked or self._fw_worker:
+            return
+        self._fw_checked = True
+        self._fw_worker = True
+
+        def work():
+            ok = firewall.rules_present(self.server.port, self.server.discovery_port)
+
+            def done():
+                self._fw_worker = False
+                self._set_fw_label(
+                    "Брандмауэр: порт открыт" if ok else "Брандмауэр: порт может быть закрыт",
+                    "#4ade80" if ok else "#fbbf24",
+                )
+
+            try:
+                self.root.after(0, done)
+            except Exception:
+                pass
+
+        threading.Thread(target=work, name="remotion-fw-check", daemon=True).start()
+
+    def _request_firewall(self):
+        if self._fw_worker:
+            return
+        self._fw_worker = True
+        self._set_fw_label("Брандмауэр: запрос прав…", "#9fb0c7")
+
+        def work():
+            ok = firewall.open_ports(self.server.port, self.server.discovery_port)
+            try:
+                self.server.log_line(
+                    "info" if ok else "warn",
+                    "Правило брандмауэра REMOTION создано" if ok
+                    else "Не удалось создать правило брандмауэра (отменено UAC или нет прав)",
+                )
+            except Exception:
+                pass
+
+            def done():
+                self._fw_worker = False
+                self._set_fw_label(
+                    "Брандмауэр: порт открыт" if ok else "Брандмауэр: порт закрыт",
+                    "#4ade80" if ok else "#f87171",
+                )
+
+            try:
+                self.root.after(0, done)
+            except Exception:
+                pass
+
+        threading.Thread(target=work, name="remotion-fw-open", daemon=True).start()
+
     def _kick(self):
         try:
             trusted = self.server.cfg.trusted()
@@ -214,6 +283,7 @@ class ServerWindow:
 
     def _refresh_once(self):
         from PIL import ImageTk
+        self._check_firewall_async()
         payload = self.server.qr_payload()
         try:
             img = qr_pil(payload, 250).convert("RGB")

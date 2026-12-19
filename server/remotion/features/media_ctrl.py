@@ -50,6 +50,12 @@ class MediaController:
         self._art_key = None
         self._last_state: dict = self._empty_state()
         self._last_poll = 0.0
+        self._pos_key = None
+        self._pos_raw: float | None = None
+        self._pos_base_wall = 0.0
+        self._pos_base_media = 0.0
+        self._pos_playing = False
+        self._revision = 0
         self._error = None
         self._audio_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="remotion-audio")
 
@@ -256,7 +262,38 @@ class MediaController:
                     state["shuffle"] = False
                 tl = session.get_timeline_properties()
                 pos, end = _secs(tl.position), _secs(tl.end_time)
-                state["position"] = pos
+                # Some players (notably Chrome/YouTube via SMTC) keep the raw
+                # timeline position unchanged while playing and only refresh it
+                # on pause/seek. Anchor the raw value and advance it by wall clock
+                # so the progress bar does not freeze between updates.
+                pos_now = time.time()
+                track_key = f"{app_id}|{state['title']}|{state['artist']}|{state['album']}"
+                playing_now = state["playing"] is True
+                stale_same = (
+                    self._pos_raw is not None
+                    and abs(pos - self._pos_raw) < 0.25
+                )
+                new_anchor = (
+                    self._pos_raw is None
+                    or track_key != self._pos_key
+                    or playing_now != self._pos_playing
+                    or pos < self._pos_raw - 1.0
+                    or (not stale_same)
+                )
+                if new_anchor:
+                    self._pos_key = track_key
+                    self._pos_raw = pos
+                    self._pos_base_wall = pos_now
+                    self._pos_base_media = pos
+                    self._pos_playing = playing_now
+                    self._revision += 1
+                if playing_now:
+                    estimated = self._pos_base_media + max(0.0, pos_now - self._pos_base_wall)
+                    if end > 0:
+                        estimated = min(estimated, end)
+                else:
+                    estimated = pos
+                state["position"] = max(0.0, estimated)
                 state["duration"] = end
                 state["can_seek"] = bool(getattr(ctl, "is_playback_position_enabled", False)
                                          and end > 0 and getattr(tl, "max_seek_time", None) is not None)
@@ -287,6 +324,7 @@ class MediaController:
             except Exception as exc:
                 self._error = f"Медиасессия недоступна: {exc}"
         state["updated"] = time.time()
+        state["revision"] = self._revision
         state["supported"] = bool(SMTC_AVAILABLE or AUDIO_AVAILABLE)
         self._last_state = state
         self._last_poll = now

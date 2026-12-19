@@ -40,11 +40,14 @@ E:\Projects\Remotion
 
 ### Установщик и EXE (рекомендуется)
 
-`dist\REMOTION-Server-Setup-1.0.0.exe` — установщик (Inno Setup, 44 МБ, без прав
+`dist\REMOTION-Server-Setup-1.0.0.exe` — установщик (Inno Setup, ~51 МБ, с правами
 администратора, ставится в `%LOCALAPPDATA%\Programs\REMOTION`):
 ярлык в меню «Пуск», при желании — значок на рабочем столе и автозапуск при
-входе в Windows (задача «Запускать REMOTION при входе в Windows»), деинсталлятор
-в «Установка и удаление программ». Внутри — собранный PyInstaller-ом
+входе в Windows (задача планировщика с наивысшими правами «Запускать REMOTION
+при входе в Windows»), деинсталлятор в «Установка и удаление программ».
+Сам сервер `REMOTION-Server.exe` собирается с манифестом `requireAdministrator`,
+а для определения температур/вентиляторов используется LibreHardwareMonitor +
+драйвер PawnIO (устанавливается установщиком автоматически). Внутри — собранный PyInstaller-ом
 `REMOTION-Server.exe` (42,9 МБ, Python внутри, консоль не нужна).
 
 Сам exe лежит в `server\dist\REMOTION-Server.exe` (можно запускать без установки).

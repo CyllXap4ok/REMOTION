@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,7 +7,6 @@ import '../core/l10n.dart';
 import '../core/utils.dart';
 import '../main.dart';
 import '../widgets/common.dart';
-import '../widgets/graphs.dart';
 
 class MediaScreen extends StatefulWidget {
   const MediaScreen({super.key});
@@ -21,17 +19,17 @@ class _MediaScreenState extends State<MediaScreen> {
   Timer? _ticker;
   bool _draggingPos = false;
   double _dragPos = 0;
+  double? _pendingSeek;
   bool _draggingVol = false;
   double _dragVol = 0;
-  DateTime _lastSeekSent = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastVolSent = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _volSendTimer;
-  Timer? _seekSendTimer;
+  Timer? _seekHoldTimer;
 
   @override
   void initState() {
     super.initState();
-    _ticker = Timer.periodic(const Duration(milliseconds: 500), (_) {
+    _ticker = Timer.periodic(const Duration(milliseconds: 200), (_) {
       if (mounted && conn.media['playing'] == true) setState(() {});
     });
   }
@@ -40,7 +38,7 @@ class _MediaScreenState extends State<MediaScreen> {
   void dispose() {
     _ticker?.cancel();
     _volSendTimer?.cancel();
-    _seekSendTimer?.cancel();
+    _seekHoldTimer?.cancel();
     super.dispose();
   }
 
@@ -53,17 +51,22 @@ class _MediaScreenState extends State<MediaScreen> {
     }
   }
 
-  void _seekTo(double value, {bool finalSend = true}) {
-    if (finalSend) {
-      _seekSendTimer?.cancel();
-      _cmd('seek', {'value': value});
-      _lastSeekSent = DateTime.now();
-    } else {
-      if (DateTime.now().difference(_lastSeekSent).inMilliseconds > 500) {
-        _lastSeekSent = DateTime.now();
-        conn.request({'type': 'media.cmd', 'cmd': 'seek', 'value': value});
-      }
+  Future<void> _seekTo(double value) async {
+    _seekHoldTimer?.cancel();
+    if (!conn.connected) return;
+    setState(() => _pendingSeek = value);
+    final res = await conn.request({'type': 'media.cmd', 'cmd': 'seek', 'value': value});
+    if (!mounted) return;
+    if (res['ok'] != true) {
+      setState(() => _pendingSeek = null);
+      showToast(context, (res['error'] ?? 'Ошибка').toString(), error: true);
+      HapticFeedback.heavyImpact();
+      return;
     }
+    // Keep showing the requested target briefly until the new state arrives.
+    _seekHoldTimer = Timer(const Duration(milliseconds: 250), () {
+      if (mounted) setState(() => _pendingSeek = null);
+    });
   }
 
   void _setVolume(double value, {bool finalSend = true}) {
@@ -99,10 +102,11 @@ class _MediaScreenState extends State<MediaScreen> {
           final album = (m['album'] ?? '').toString();
           final app = (m['app'] ?? '').toString();
           final duration = (m['duration'] is num) ? (m['duration'] as num).toDouble() : 0.0;
-          var position = (m['position'] is num) ? (m['position'] as num).toDouble() : 0.0;
-          final updated = (m['updated'] is num) ? (m['updated'] as num).toDouble() : 0.0;
-          if (playing && updated > 0 && !_draggingPos) {
-            position += (DateTime.now().millisecondsSinceEpoch / 1000.0 - updated).clamp(0.0, 2.0);
+          var position = conn.mediaPositionNow;
+          if (_draggingPos) {
+            position = _dragPos;
+          } else if (_pendingSeek != null) {
+            position = _pendingSeek!;
           }
           if (duration > 0) position = position.clamp(0.0, duration);
           final hasMedia = title.isNotEmpty || m['available'] == true;
@@ -117,7 +121,6 @@ class _MediaScreenState extends State<MediaScreen> {
           final device = (m['device'] is Map) ? Map<String, dynamic>.from(m['device'] as Map) : <String, dynamic>{};
           final canVolume = conn.perm('media.volume');
           final volStep = store.getInt('media.volumeStep', 2);
-          final seekDuringDrag = store.getBool('media.seekDuringDrag', false);
 
           return ListView(
             padding: EdgeInsets.fromLTRB(16, 4, 16, 24 + MediaQuery.paddingOf(context).bottom),
@@ -182,7 +185,7 @@ class _MediaScreenState extends State<MediaScreen> {
                 ),
               ],
               const SizedBox(height: 16),
-              _buildProgress(context, position, duration, canSeek, seekDuringDrag),
+              _buildProgress(context, position, duration, canSeek),
               const SizedBox(height: 10),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
@@ -343,41 +346,70 @@ class _MediaScreenState extends State<MediaScreen> {
     );
   }
 
-  Widget _buildProgress(BuildContext context, double position, double duration, bool canSeek, bool seekDuringDrag) {
+  Widget _buildProgress(BuildContext context, double position, double duration, bool canSeek) {
     final scheme = Theme.of(context).colorScheme;
     final display = _draggingPos ? _dragPos.clamp(0.0, duration > 0 ? duration : 1.0) : position;
     final max = duration > 0 ? duration : 1.0;
     final value = display.clamp(0.0, max);
+    final showTooltip = _draggingPos || _pendingSeek != null;
     return Column(
       children: [
         LayoutBuilder(builder: (context, c) {
           final frac = duration > 0 ? value / duration : 0.0;
+          const tooltipWidth = 100.0;
+          const trackPadding = 24.0;
+          final maxLeft = c.maxWidth > tooltipWidth ? c.maxWidth - tooltipWidth : 0.0;
+          final tooltipLeft = (trackPadding + frac * (c.maxWidth - trackPadding * 2) - tooltipWidth / 2)
+              .clamp(0.0, maxLeft)
+              .toDouble();
           return SizedBox(
-            height: 46,
+            height: 92,
             child: Stack(
-              alignment: Alignment.bottomCenter,
+              clipBehavior: Clip.none,
               children: [
-                if (_draggingPos)
-                  Positioned(
-                    left: (frac * (c.maxWidth - 48)).clamp(0.0, c.maxWidth - 66),
-                    top: 0,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(color: scheme.primary, borderRadius: BorderRadius.circular(8)),
-                      child: Text(fmtDuration(display), style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700)),
+                // Keep the Stack children stable: hiding/showing the bubble
+                // must not recreate the Slider and cancel its drag gesture.
+                Positioned(
+                  left: tooltipLeft,
+                  top: 0,
+                  child: IgnorePointer(
+                    child: Opacity(
+                      opacity: showTooltip ? 1.0 : 0.0,
+                      child: Container(
+                        width: tooltipWidth,
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: scheme.primary,
+                          borderRadius: BorderRadius.circular(12),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.28),
+                              blurRadius: 10,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        child: Text(
+                          fmtDuration(display),
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800),
+                        ),
+                      ),
                     ),
                   ),
+                ),
                 Positioned(
                   left: 0,
                   right: 0,
                   bottom: 0,
                   child: SliderTheme(
                     data: SliderTheme.of(context).copyWith(
-                      trackHeight: 5,
-                      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-                      overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
+                      trackHeight: 6,
+                      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 9),
+                      overlayShape: const RoundSliderOverlayShape(overlayRadius: 22),
                     ),
                     child: Slider(
+                      key: const ValueKey('media-seek-slider'),
                       value: value,
                       max: max,
                       onChanged: canSeek
@@ -386,9 +418,6 @@ class _MediaScreenState extends State<MediaScreen> {
                                 _draggingPos = true;
                                 _dragPos = v;
                               });
-                              if (seekDuringDrag) {
-                                _seekTo(v, finalSend: false);
-                              }
                             }
                           : null,
                       onChangeEnd: canSeek
@@ -396,7 +425,7 @@ class _MediaScreenState extends State<MediaScreen> {
                               setState(() {
                                 _draggingPos = false;
                               });
-                              _seekTo(v, finalSend: true);
+                              _seekTo(v);
                             }
                           : null,
                     ),
@@ -421,7 +450,6 @@ class _MediaScreenState extends State<MediaScreen> {
   }
 
   Widget _appVolumeCard(BuildContext context, Map<String, dynamic> appVol) {
-    final scheme = Theme.of(context).colorScheme;
     final name = (appVol['name'] ?? '').toString();
     final vol = (appVol['volume'] is num) ? (appVol['volume'] as num).toDouble() : 0.0;
     return AppCard(

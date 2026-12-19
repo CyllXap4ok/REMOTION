@@ -237,7 +237,7 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
                         padding: const EdgeInsets.only(bottom: 4),
                         child: Text(
                           g['na'] == true
-                              ? 'Датчики NVIDIA недоступны'
+                              ? 'Датчики видеокарты недоступны'
                               : [
                                   if (g['temp'] != null) '${fmtNum(g['temp'])} °C',
                                   if (g['mem_used'] != null && g['mem_total'] != null) '${fmtNum(g['mem_used'], 0)} / ${fmtNum(g['mem_total'], 0)} МБ',

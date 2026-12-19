@@ -1,4 +1,4 @@
-; Inno Setup script for REMOTION Server
+﻿; Inno Setup script for REMOTION Server
 ; Build: ISCC.exe remotion.iss   (output -> E:\Projects\Remotion\dist\REMOTION-Server-Setup-1.0.0.exe)
 
 #define MyAppName "REMOTION Server"
@@ -14,11 +14,10 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={autopf}\REMOTION
+DefaultDirName={localappdata}\Programs\REMOTION
 DefaultGroupName=REMOTION
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequired=admin
 OutputDir=E:\Projects\Remotion\dist
 OutputBaseFilename=REMOTION-Server-Setup-1.0.0
 SetupIconFile={#IconFile}
@@ -45,6 +44,8 @@ Name: "autostart"; Description: "Запускать REMOTION при входе �
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "E:\Projects\Remotion\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "E:\Projects\Remotion\server\assets\PawnIO_setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
+Source: "E:\Projects\Remotion\installer\autostart_task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\REMOTION Server"; Filename: "{app}\{#MyAppExeName}"; Comment: "Сервер REMOTION — управление ПК с телефона"
@@ -52,10 +53,20 @@ Name: "{autoprograms}\Удалить REMOTION Server"; Filename: "{uninstallexe}
 Name: "{autodesktop}\REMOTION Server"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "REMOTION Server"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "REMOTION Server"; Flags: deletevalue
 
 [Run]
+Filename: "{tmp}\PawnIO_setup.exe"; Parameters: "-install -silent"; StatusMsg: "Установка драйвера датчиков PawnIO…"; Flags: runhidden waituntilterminated; Check: not PawnIOInstalled
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\autostart_task.ps1"" install ""{app}\{#MyAppExeName}"""; Flags: runhidden waituntilterminated; Tasks: autostart
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--tray"; Description: "Запустить REMOTION Server сейчас (окно + значок в трее)"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "taskkill.exe"; Parameters: "/IM {#MyAppExeName} /F"; Flags: runhidden; RunOnceId: "KillRemotionServer"
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\autostart_task.ps1"" uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveRemotionTask"
+
+[Code]
+function PawnIOInstalled(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{sd}\Program Files\PawnIO\uninstall.exe')) or
+            FileExists(ExpandConstant('{sd}\Program Files (x86)\PawnIO\uninstall.exe'));
+end;

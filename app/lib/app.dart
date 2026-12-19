@@ -108,7 +108,7 @@ class _RemotionAppState extends State<RemotionApp> with WidgetsBindingObserver {
     if (parts.length != 2) return;
     final port = int.tryParse(parts[1]) ?? 47801;
     try {
-      await conn.connect(h: parts[0], p: port, useToken: conn.token, reconnect: true);
+      await conn.connect(h: parts[0], p: port, reconnect: true);
     } catch (_) {
       // stays disconnected; the user can reconnect manually
     }

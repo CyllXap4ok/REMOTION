@@ -14,6 +14,7 @@ import 'package:remotion_app/screens/power_screen.dart';
 import 'package:remotion_app/screens/screen_control_screen.dart';
 import 'package:remotion_app/screens/settings_screen.dart';
 import 'package:remotion_app/screens/touchpad_screen.dart';
+import 'package:remotion_app/widgets/common.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 Future<void> pumpScreen(WidgetTester tester, Widget child, String name) async {
@@ -48,6 +49,27 @@ void main() {
     expect(find.text('REMOTION'), findsOneWidget);
     expect(ex, isNull);
     await tester.pump(const Duration(seconds: 2));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('connect action cards have equal height on a narrow screen', (tester) async {
+    tester.view.physicalSize = const Size(900, 1800);
+    tester.view.devicePixelRatio = 2.5;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(MaterialApp(
+      theme: AppTheme.build(Brightness.dark, AppTheme.accentChoices.first),
+      home: const ConnectScreen(),
+    ));
+    await tester.pump();
+    final qrCard = tester.getSize(find.ancestor(
+      of: find.text('Сканировать QR-код'),
+      matching: find.byType(AppCard),
+    ));
+    final discoverCard = tester.getSize(find.ancestor(
+      of: find.text('Найти ПК в сети'),
+      matching: find.byType(AppCard),
+    ));
+    expect(qrCard.height, discoverCard.height);
     expect(tester.takeException(), isNull);
   });
 

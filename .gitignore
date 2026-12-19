@@ -17,6 +17,10 @@ server/build/
 server/dist/
 server/data/
 server/*.spec
+server/remotion/sensors/
+server/helpers/SensorHelper/bin/
+server/helpers/SensorHelper/obj/
+server/assets/PawnIO_setup.exe
 
 # Build outputs / local release binaries (uploaded as GitHub Release assets)
 dist/

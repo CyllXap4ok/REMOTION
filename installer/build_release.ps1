@@ -1,4 +1,4 @@
-# Rebuilds REMOTION-Server.exe (PyInstaller) and the Inno Setup installer.
+﻿# Rebuilds REMOTION-Server.exe (PyInstaller) and the Inno Setup installer.
 # Requirements: Python 3.10+ with server\requirements.txt + pyinstaller + pystray,
 #               Inno Setup 6 (ISCC.exe).
 $ErrorActionPreference = "Stop"
@@ -10,8 +10,20 @@ if (-not (Test-Path $py)) { $py = "python" }
 Push-Location $server
 & $py -m pip install --quiet -r requirements.txt pyinstaller pystray
 & $py -c "import sys; sys.path.insert(0, '.'); from remotion.tray import save_icon_file; save_icon_file(r'assets\remotion.ico')"
-& $py -m PyInstaller --noconfirm --clean --onefile --windowed --name REMOTION-Server `
+$helperProject = Join-Path $server "helpers\SensorHelper\SensorHelper.csproj"
+if (Test-Path $helperProject) {
+    $sensorsOut = Join-Path $server "remotion\sensors"
+    & dotnet publish $helperProject -c Release -o $sensorsOut | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Не удалось собрать SensorHelper" }
+}
+$pawnio = Join-Path $server "assets\PawnIO_setup.exe"
+if (-not (Test-Path $pawnio)) {
+    New-Item -ItemType Directory -Force (Split-Path $pawnio) | Out-Null
+    Invoke-WebRequest -Uri "https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe" -OutFile $pawnio
+}
+& $py -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin --name REMOTION-Server `
     --icon assets\remotion.ico `
+    --add-data "remotion\sensors;remotion\sensors" `
     --collect-all comtypes --collect-all pycaw --collect-all screen_brightness_control `
     --collect-all wmi --collect-all pystray --collect-all qrcode --hidden-import win32timezone `
     remotion_server.py

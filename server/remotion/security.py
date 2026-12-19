@@ -11,6 +11,23 @@ import time
 from pathlib import Path
 
 
+def _default_route_ip() -> str | None:
+    """IP of the interface Windows uses for the default route, if any."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            # connect() on UDP does not send packets; it only selects a route.
+            s.connect(("10.255.255.255", 1))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                return ip
+        finally:
+            s.close()
+    except OSError:
+        pass
+    return None
+
+
 def local_ipv4_addresses() -> list[str]:
     ips = {"127.0.0.1"}
     try:
@@ -19,19 +36,17 @@ def local_ipv4_addresses() -> list[str]:
             ips.add(info[4][0])
     except OSError:
         pass
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            s.connect(("10.255.255.255", 1))
-            ips.add(s.getsockname()[0])
-        finally:
-            s.close()
-    except OSError:
-        pass
+    default = _default_route_ip()
+    if default:
+        ips.add(default)
     return sorted(i for i in ips if not i.startswith("169.254."))
 
 
 def primary_ip() -> str:
+    """Prefer the LAN interface used by the default route over VPN/virtual adapters."""
+    default = _default_route_ip()
+    if default:
+        return default
     for ip in local_ipv4_addresses():
         if ip.startswith("127."):
             continue
@@ -128,9 +143,9 @@ class PairingCode:
             return max(0, int(round(self._expires - time.time())))
 
     def rotate(self) -> str:
+        """Force a new code (used by the "new code" button and tray menu)."""
         with self._lock:
-            if time.time() >= self._expires:
-                self._rotate()
+            self._rotate()
             return self._code
 
     def is_locked(self, ip: str) -> int:

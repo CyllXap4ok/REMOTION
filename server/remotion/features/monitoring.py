@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import collections
+import json
 import math
 import os
 import platform
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import psutil
 
@@ -48,6 +51,12 @@ class MonitoringCollector:
         self._ping_cache = {"ts": 0.0, "ms": None, "target": ""}
         self._cpu_name = self._read_cpu_name()
         self._uptime_base = None
+        self._sensor_proc = None
+        self._sensor_thread = None
+        self._sensor_latest = None
+        self._sensor_latest_ts = 0.0
+        self._sensor_started_at = 0.0
+        self._sensor_lock = threading.Lock()
         psutil.cpu_percent(interval=None, percpu=True)  # prime
         # NOTE: WMI (COM) must never be touched on the main/asyncio thread:
         # it breaks WinRT async calls (album art) in the same process.  All WMI
@@ -69,6 +78,188 @@ class MonitoringCollector:
                 return str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip()
         except Exception:
             return platform.processor() or "CPU"
+
+    # -------------------------------------------------- LibreHardwareMonitor
+    @staticmethod
+    def _sensor_helper_path() -> Path:
+        if getattr(sys, "frozen", False):
+            base = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "remotion" / "sensors"
+        else:
+            base = Path(__file__).resolve().parent.parent / "sensors"
+        return base / "SensorHelper.exe"
+
+    def _ensure_sensor_helper(self):
+        with self._sensor_lock:
+            proc = self._sensor_proc
+            if proc is not None and proc.poll() is None:
+                return
+            now = time.time()
+            if proc is not None and now - self._sensor_started_at < 15.0:
+                return
+            exe = self._sensor_helper_path()
+            if not exe.exists():
+                return
+            try:
+                flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+                proc = subprocess.Popen(
+                    [str(exe)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    creationflags=flags,
+                )
+            except Exception:
+                return
+            self._sensor_proc = proc
+            self._sensor_started_at = now
+
+        def reader(p=proc):
+            try:
+                for line in p.stdout:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except Exception:
+                        continue
+                    with self._sensor_lock:
+                        self._sensor_latest = data
+                        self._sensor_latest_ts = time.time()
+            except Exception:
+                pass
+
+        self._sensor_thread = threading.Thread(
+            target=reader, name="remotion-sensors", daemon=True
+        )
+        self._sensor_thread.start()
+
+    def _sensor_hardware(self) -> list[dict]:
+        self._ensure_sensor_helper()
+        with self._sensor_lock:
+            data = self._sensor_latest
+            ts = self._sensor_latest_ts
+        if not isinstance(data, dict) or time.time() - ts > 5.0:
+            return []
+        hws = data.get("hardware")
+        if not isinstance(hws, list):
+            return []
+        return [h for h in hws if isinstance(h, dict)]
+
+    def close(self):
+        with self._sensor_lock:
+            proc = self._sensor_proc
+            self._sensor_proc = None
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _sensor_value(sensors: list[dict], stype: str, *names: str, contains: str | None = None):
+        lowered = [n.lower() for n in names]
+        for s in sensors:
+            if s.get("type") != stype:
+                continue
+            v = s.get("value")
+            if not isinstance(v, (int, float)):
+                continue
+            name = str(s.get("name") or "").lower()
+            if name in lowered:
+                return float(v)
+        if contains is not None:
+            for s in sensors:
+                if s.get("type") != stype:
+                    continue
+                v = s.get("value")
+                if isinstance(v, (int, float)) and contains in str(s.get("name") or "").lower():
+                    return float(v)
+        return None
+
+    def _lhm_gpus(self, hws: list[dict]) -> list[dict]:
+        gpus = []
+        for hw in hws:
+            htype = str(hw.get("type") or "")
+            if not htype.startswith("Gpu"):
+                continue
+            sensors = [s for s in (hw.get("sensors") or []) if isinstance(s, dict)]
+            if not sensors:
+                continue
+            load = self._sensor_value(sensors, "Load", "GPU Core")
+            if load is None:
+                d3d = [
+                    float(s["value"]) for s in sensors
+                    if s.get("type") == "Load" and "d3d" in str(s.get("name") or "").lower()
+                    and isinstance(s.get("value"), (int, float))
+                ]
+                load = max(d3d) if d3d else None
+            mem_used = self._sensor_value(sensors, "SmallData", "GPU Memory Used", "D3D Dedicated Memory Used")
+            mem_total = self._sensor_value(sensors, "SmallData", "GPU Memory Total", "D3D Dedicated Memory Total")
+            mem_load = self._sensor_value(sensors, "Load", "GPU Memory")
+            if mem_used is None and mem_total is not None and mem_load is not None:
+                mem_used = round(mem_total * mem_load / 100.0, 1)
+            temp = self._sensor_value(sensors, "Temperature", "GPU Core")
+            if temp is None:
+                temps = [
+                    float(s["value"]) for s in sensors
+                    if s.get("type") == "Temperature" and isinstance(s.get("value"), (int, float))
+                ]
+                temp = temps[0] if temps else None
+            core_freq = self._sensor_value(sensors, "Clock", "GPU Core")
+            mem_freq = self._sensor_value(sensors, "Clock", "GPU Memory")
+            fan = self._sensor_value(sensors, "Control", "GPU Fan")
+            if fan is None:
+                raw_fan = self._sensor_value(sensors, "Fan", "GPU Fan", contains="fan")
+                if raw_fan is not None and 0 <= raw_fan <= 100:
+                    fan = raw_fan
+            power = self._sensor_value(sensors, "Power", "GPU Package", "GPU Power", contains="package")
+            if power is None:
+                power = self._sensor_value(sensors, "Power", "GPU Core", contains="gpu")
+            gpus.append({
+                "name": str(hw.get("name") or "GPU"),
+                "load": round(load, 1) if load is not None else None,
+                "mem_used": round(mem_used, 1) if mem_used is not None else None,
+                "mem_total": round(mem_total, 1) if mem_total is not None else None,
+                "temp": round(temp, 1) if temp is not None else None,
+                "core_freq": round(core_freq) if core_freq is not None else None,
+                "mem_freq": round(mem_freq) if mem_freq is not None else None,
+                "fan": round(fan) if fan is not None else None,
+                "power": round(power, 1) if power is not None else None,
+                "mem_load": round(mem_load, 1) if mem_load is not None else None,
+                "na": False,
+            })
+        return gpus
+
+    def _lhm_cpu_temp(self, hws: list[dict]) -> float | None:
+        values = []
+        preferred = None
+        for hw in hws:
+            if str(hw.get("type") or "") != "Cpu":
+                continue
+            for s in hw.get("sensors") or []:
+                if not isinstance(s, dict) or s.get("type") != "Temperature":
+                    continue
+                v = s.get("value")
+                if not (isinstance(v, (int, float)) and 0 < v < 150):
+                    continue
+                values.append(float(v))
+                name = str(s.get("name") or "").lower()
+                if "tctl" in name or "tdie" in name or "package" in name:
+                    preferred = float(v)
+                    break
+        if preferred is not None:
+            return preferred
+        return max(values) if values else None
 
     def _wmi(self):
         try:
@@ -125,15 +316,19 @@ class MonitoringCollector:
                     gpus.append({
                         "name": g.Name,
                         "load": None, "mem_used": None,
-                        "mem_total": round((g.AdapterRAM or 0) / 1024 ** 3, 1) if g.AdapterRAM else None,
+                        "mem_total": round(abs(g.AdapterRAM or 0) / 1024 ** 3, 1) if g.AdapterRAM else None,
                         "temp": None, "core_freq": None, "mem_freq": None,
-                        "fan": None, "power": None, "mem_load": None, "na": False,
+                        "fan": None, "power": None, "mem_load": None, "na": True,
                     })
         except Exception:
             pass
         return gpus
 
-    def _gpu(self) -> list[dict]:
+    def _gpu(self, hws: list[dict] | None = None) -> list[dict]:
+        # LibreHardwareMonitor covers AMD/Intel/NVIDIA sensors without vendor tools.
+        gpus = self._lhm_gpus(hws or [])
+        if gpus:
+            return gpus
         now = time.time()
         if self._last_gpu is not None and now - self._last_gpu_ts < 1.5:
             return self._last_gpu
@@ -214,6 +409,7 @@ class MonitoringCollector:
                          "uptime": int(time.time() - psutil.boot_time()), "blocks": blocks,
                          "flat": {}}
             flat: dict[str, float] = {}
+            hws = self._sensor_hardware()
 
             # CPU
             pcpu = psutil.cpu_percent(interval=None, percpu=True)
@@ -224,8 +420,9 @@ class MonitoringCollector:
                 max_freq = round(freq.max) if freq else None
             except Exception:
                 cur_freq, max_freq = None, None
-            temps = self._collect_wmi_temps()
-            cpu_temp = temps[0]["value"] if temps else None
+            lhm_cpu_temp = self._lhm_cpu_temp(hws)
+            temps = self._collect_wmi_temps() if lhm_cpu_temp is None else []
+            cpu_temp = lhm_cpu_temp if lhm_cpu_temp is not None else (temps[0]["value"] if temps else None)
             out["cpu"] = {
                 "load": overall, "cores": [round(x, 1) for x in pcpu],
                 "freq": cur_freq, "freq_max": max_freq, "temp": cpu_temp,
@@ -247,7 +444,7 @@ class MonitoringCollector:
             flat["ram_used"] = out["ram"]["used"]
 
             # GPU
-            gpus = self._gpu() if blocks.get("gpu", True) else []
+            gpus = self._gpu(hws) if blocks.get("gpu", True) else []
             out["gpu"] = gpus
             if gpus:
                 g = gpus[0]
@@ -317,20 +514,87 @@ class MonitoringCollector:
                 out["net"] = {"up": 0, "down": 0, "adapter": "", "type": "", "ip": "", "ping": None, "ping_target": ""}
 
             # Temperatures / fans
-            temp_list = [{"name": "Процессор (пакет)", "value": cpu_temp, "unit": "°C", "status": self._temp_status(cpu_temp, 80, 95)}]
-            for g in gpus:
-                temp_list.append({"name": f"Видеокарта {g['name']}", "value": g.get("temp"), "unit": "°C",
-                                  "status": self._temp_status(g.get("temp"), 80, 90)})
+            temp_list: list[dict] = []
+
+            def add_temp(name: str, value, warn: float = 80, hot: float = 95):
+                v = round(float(value), 1) if isinstance(value, (int, float)) else None
+                temp_list.append({"name": name, "value": v, "unit": "°C",
+                                  "status": self._temp_status(v, warn, hot)})
+
+            add_temp("Процессор (пакет)", cpu_temp, 80, 95)
+            gpu_temps_added = False
+            for hw in hws:
+                if not str(hw.get("type") or "").startswith("Gpu"):
+                    continue
+                for s in hw.get("sensors") or []:
+                    if not isinstance(s, dict) or s.get("type") != "Temperature":
+                        continue
+                    v = s.get("value")
+                    if not isinstance(v, (int, float)) or v <= 0:
+                        continue
+                    label = f"Видеокарта {hw.get('name', '')}"
+                    sensor_name = str(s.get("name") or "")
+                    if sensor_name.lower() != "gpu core":
+                        label = f"{label} · {sensor_name}"
+                    add_temp(label, v, 80, 90)
+                    gpu_temps_added = True
+            if not gpu_temps_added:
+                for g in gpus:
+                    add_temp(f"Видеокарта {g['name']}", g.get("temp"), 80, 90)
+            other_hw_temp = False
+            for hw in hws:
+                htype = str(hw.get("type") or "")
+                if htype == "Cpu" or htype.startswith("Gpu"):
+                    continue
+                for s in hw.get("sensors") or []:
+                    if not isinstance(s, dict) or s.get("type") != "Temperature":
+                        continue
+                    v = s.get("value")
+                    if not isinstance(v, (int, float)) or v <= 0:
+                        continue
+                    sensor_name = str(s.get("name") or hw.get("name") or "Датчик")
+                    low_name = sensor_name.lower()
+                    if "warning" in low_name or "critical" in low_name:
+                        continue
+                    add_temp(f"{hw.get('name', '')} · {sensor_name}".strip(" ·"), v, 80, 95)
+                    other_hw_temp = True
             for t in temps[1:]:
-                temp_list.append({"name": t["name"], "value": t["value"], "unit": "°C",
-                                  "status": self._temp_status(t["value"], 80, 95)})
-            temp_list.append({"name": "Материнская плата", "value": None, "unit": "°C", "status": "na"})
-            for d in disks:
-                temp_list.append({"name": f"Накопитель {d['mount']}", "value": None, "unit": "°C", "status": "na"})
+                add_temp(str(t.get("name") or "Термозона"), t.get("value"), 80, 95)
+            if not other_hw_temp:
+                add_temp("Материнская плата", None)
+            storage_temp_added = any(
+                str(hw.get("type") or "") == "Storage" and any(
+                    isinstance(s, dict) and s.get("type") == "Temperature"
+                    and isinstance(s.get("value"), (int, float)) and s.get("value") > 0
+                    for s in (hw.get("sensors") or [])
+                )
+                for hw in hws
+            )
+            if not storage_temp_added:
+                for d in disks:
+                    add_temp(f"Накопитель {d['mount']}", None)
             out["temps"] = temp_list if blocks.get("temps", True) else []
-            fans = [{"name": "Вентилятор ЦП", "rpm": None}, {"name": "Вентилятор корпуса", "rpm": None}]
-            if gpus and gpus[0].get("fan") is not None:
-                fans[0]["rpm"] = f"{int(gpus[0]['fan'])} %"
+
+            fans: list[dict] = []
+            for hw in hws:
+                for s in hw.get("sensors") or []:
+                    if not isinstance(s, dict) or s.get("type") != "Fan":
+                        continue
+                    v = s.get("value")
+                    if not isinstance(v, (int, float)):
+                        continue
+                    sensor_name = str(s.get("name") or "Вентилятор")
+                    if sensor_name.lower().startswith("fan"):
+                        sensor_name = sensor_name.replace("Fan", "Вентилятор", 1)
+                    elif sensor_name.lower().startswith("gpu fan"):
+                        sensor_name = sensor_name.replace("GPU Fan", "Вентилятор GPU", 1)
+                    hw_name = str(hw.get("name") or "")
+                    label = f"{sensor_name} ({hw_name})" if hw_name and hw_name.lower() not in sensor_name.lower() else sensor_name
+                    fans.append({"name": label, "rpm": f"{int(round(v))} об/мин"})
+            if not fans:
+                fans = [{"name": "Вентилятор ЦП", "rpm": None}, {"name": "Вентилятор корпуса", "rpm": None}]
+                if gpus and gpus[0].get("fan") is not None:
+                    fans[0]["rpm"] = f"{int(gpus[0]['fan'])} %"
             out["fans"] = fans if blocks.get("fans", True) else []
 
             # history

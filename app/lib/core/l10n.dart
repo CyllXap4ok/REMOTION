@@ -118,7 +118,6 @@ class L {
     'Не выключать экран': 'Keep screen awake',
     'Блокировать системные жесты': 'Block system gestures',
     'Шаг перемотки': 'Seek step',
-    'Перематывать при перетаскивании': 'Seek while dragging',
     'Показывать обложку': 'Show artwork',
     'Шаг громкости': 'Volume step',
     'Показывать устройства вывода': 'Show output devices',
@@ -152,6 +151,8 @@ class L {
     'ЛКМ': 'LMB',
     'ПКМ': 'RMB',
     'Служебные': 'System buttons',
+    'Камера недоступна. Разрешите доступ к камере в настройках телефона.': 'Camera is unavailable. Allow camera access in the phone settings.',
+    'Наведите камеру на QR-код в окне REMOTION на ПК': 'Point the camera at the QR code in the REMOTION window on the PC',
   };
 
   static String tr(String ru) => lang == 'en' ? (_en[ru] ?? ru) : ru;

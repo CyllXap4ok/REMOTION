@@ -589,7 +589,6 @@ class _SettingsGroupScreenState extends State<SettingsGroupScreen> {
             if (v != null) _put('media.seekStep', int.parse(v));
           },
         ),
-        SwitchRow(title: tr('Перематывать при перетаскивании'), subtitle: 'По умолчанию перемотка выполняется при отпускании ползунка', value: s.getBool('media.seekDuringDrag', false), onChanged: (v) => _put('media.seekDuringDrag', v)),
         SwitchRow(title: 'Показывать кнопки «Назад / Вперёд на N секунд»', value: s.getBool('media.showSeekButtons', true), onChanged: (v) => _put('media.showSeekButtons', v)),
         ChoiceRow(
           title: 'Источник воспроизведения',

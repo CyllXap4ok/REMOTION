@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
-import '../core/connection.dart';
 import '../core/l10n.dart';
 import '../main.dart';
 import '../widgets/common.dart';
@@ -44,11 +43,21 @@ class _ConnectScreenState extends State<ConnectScreen> {
       _found = [];
       _error = null;
     });
+    if (!await conn.ensureLocalNetworkPermission()) {
+      if (!mounted) return;
+      setState(() {
+        _discovering = false;
+        _error = conn.lastError;
+      });
+      showToast(context, conn.lastError ?? 'Нет доступа к локальной сети', error: true);
+      return;
+    }
     final res = await conn.discover(wait: const Duration(milliseconds: 800));
     if (!mounted) return;
     setState(() {
       _discovering = false;
       _found = res;
+      if (res.isEmpty && conn.lastError != null) _error = conn.lastError;
     });
   }
 
@@ -65,7 +74,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
       _error = null;
     });
     try {
-      await conn.connect(h: h, p: p, code: c.isEmpty ? null : c, useToken: c.isEmpty ? (token ?? conn.token) : null);
+      await conn.connect(h: h, p: p, code: c.isEmpty ? null : c, useToken: c.isEmpty ? (token ?? conn.tokenFor(h, p)) : null);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('${tr('Подключено')}: ${conn.pcName}')));
       Navigator.of(context).popUntil((r) => r.isFirst);
@@ -114,28 +123,31 @@ class _ConnectScreenState extends State<ConnectScreen> {
       body: ListView(
         padding: EdgeInsets.fromLTRB(16, 4, 16, 24 + MediaQuery.paddingOf(context).bottom),
         children: [
-          Row(
-            children: [
-              Expanded(
-                child: _ActionCard(
-                  icon: Icons.qr_code_scanner_rounded,
-                  title: tr('Сканировать QR-код'),
-                  subtitle: 'remotion://pair…',
-                  color: const Color(0xFF4C8DFF),
-                  onTap: _scanQr,
+          IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  child: _ActionCard(
+                    icon: Icons.qr_code_scanner_rounded,
+                    title: tr('Сканировать QR-код'),
+                    subtitle: 'remotion://pair…',
+                    color: const Color(0xFF4C8DFF),
+                    onTap: _scanQr,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: _ActionCard(
-                  icon: Icons.wifi_find_rounded,
-                  title: tr('Найти ПК в сети'),
-                  subtitle: _discovering ? tr('Поиск…') : 'UDP 47800',
-                  color: const Color(0xFF22C59B),
-                  onTap: _discovering ? null : _discover,
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _ActionCard(
+                    icon: Icons.wifi_find_rounded,
+                    title: tr('Найти ПК в сети'),
+                    subtitle: _discovering ? tr('Поиск…') : 'UDP 47800',
+                    color: const Color(0xFF22C59B),
+                    onTap: _discovering ? null : _discover,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
           if (_discovering)
             const Padding(
@@ -254,11 +266,13 @@ class _ConnectScreenState extends State<ConnectScreen> {
                         Expanded(
                           child: InkWell(
                             onTap: () async {
-                              _host.text = pc['host'].toString();
-                              _port.text = (pc['port'] ?? 47801).toString();
-                              final hasToken = (conn.token ?? '').isNotEmpty;
-                              if (hasToken) {
-                                await _connect(host: pc['host'].toString(), port: pc['port'] as int, token: conn.token);
+                              final h = pc['host'].toString();
+                              final p = (pc['port'] ?? 47801) as int;
+                              _host.text = h;
+                              _port.text = p.toString();
+                              final savedToken = conn.tokenFor(h, p);
+                              if (savedToken != null && savedToken.isNotEmpty) {
+                                await _connect(host: h, port: p, token: savedToken);
                               } else {
                                 showToast(context, 'Введите код подключения с экрана ПК');
                               }
@@ -355,40 +369,64 @@ class _QrScanPageState extends State<_QrScanPage> {
           ),
         ],
       ),
-      body: Stack(
-        alignment: Alignment.center,
-        children: [
-          MobileScanner(
-            controller: _controller,
-            onDetect: (capture) {
-              if (_handled) return;
-              for (final b in capture.barcodes) {
-                final raw = b.rawValue;
-                if (raw != null && raw.startsWith('remotion://')) {
-                  _handled = true;
-                  HapticFeedback.mediumImpact();
-                  Navigator.pop(context, raw);
-                  return;
+      body: SafeArea(
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            MobileScanner(
+              controller: _controller,
+              errorBuilder: (context, error) => Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.no_photography_outlined, color: Colors.white70, size: 48),
+                      const SizedBox(height: 12),
+                      Text(
+                        tr('Камера недоступна. Разрешите доступ к камере в настройках телефона.'),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.white70, height: 1.4),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              onDetect: (capture) {
+                if (_handled) return;
+                for (final b in capture.barcodes) {
+                  final raw = b.rawValue;
+                  if (raw != null && raw.startsWith('remotion://')) {
+                    _handled = true;
+                    HapticFeedback.mediumImpact();
+                    Navigator.pop(context, raw);
+                    return;
+                  }
                 }
-              }
-            },
-          ),
-          IgnorePointer(
-            child: Container(
-              width: 250,
-              height: 250,
-              decoration: BoxDecoration(
-                border: Border.all(color: Colors.white, width: 3),
-                borderRadius: BorderRadius.circular(24),
+              },
+            ),
+            IgnorePointer(
+              child: Container(
+                width: 250,
+                height: 250,
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.white, width: 3),
+                  borderRadius: BorderRadius.circular(24),
+                ),
               ),
             ),
-          ),
-          const Positioned(
-            bottom: 40,
-            child: Text('Наведите камеру на QR-код в окне REMOTION на ПК',
-                style: TextStyle(color: Colors.white70)),
-          ),
-        ],
+            Positioned(
+              left: 24,
+              right: 24,
+              bottom: 24,
+              child: Text(
+                tr('Наведите камеру на QR-код в окне REMOTION на ПК'),
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white70),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

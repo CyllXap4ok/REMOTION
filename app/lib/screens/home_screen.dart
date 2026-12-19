@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -294,7 +293,14 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     if (code == null) return;
     try {
-      await conn.connect(h: pc['host'], p: pc['port'] as int, code: code.isEmpty ? null : code, useToken: code.isEmpty ? conn.token : null);
+      final h = pc['host'].toString();
+      final p = (pc['port'] ?? 47801) as int;
+      await conn.connect(
+        h: h,
+        p: p,
+        code: code.isEmpty ? null : code,
+        useToken: code.isEmpty ? conn.tokenFor(h, p) : null,
+      );
     } catch (e) {
       if (mounted) showToast(context, conn.lastError ?? 'Не удалось подключиться', error: true);
     }
@@ -463,11 +469,15 @@ class _MediaTile extends StatefulWidget {
 
 class _MediaTileState extends State<_MediaTile> {
   Timer? _timer;
+  Timer? _seekHoldTimer;
+  bool _draggingPos = false;
+  double _dragPos = 0;
+  double? _pendingSeek;
 
   @override
   void initState() {
     super.initState();
-    _timer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+    _timer = Timer.periodic(const Duration(milliseconds: 200), (_) {
       if (mounted && conn.media['playing'] == true) setState(() {});
     });
   }
@@ -475,7 +485,25 @@ class _MediaTileState extends State<_MediaTile> {
   @override
   void dispose() {
     _timer?.cancel();
+    _seekHoldTimer?.cancel();
     super.dispose();
+  }
+
+  Future<void> _seekTo(double value) async {
+    _seekHoldTimer?.cancel();
+    if (!conn.connected) return;
+    setState(() => _pendingSeek = value);
+    final res = await conn.request({'type': 'media.cmd', 'cmd': 'seek', 'value': value});
+    if (!mounted) return;
+    if (res['ok'] != true) {
+      setState(() => _pendingSeek = null);
+      showToast(context, (res['error'] ?? 'Ошибка').toString(), error: true);
+      HapticFeedback.heavyImpact();
+      return;
+    }
+    _seekHoldTimer = Timer(const Duration(milliseconds: 250), () {
+      if (mounted) setState(() => _pendingSeek = null);
+    });
   }
 
   @override
@@ -487,15 +515,17 @@ class _MediaTileState extends State<_MediaTile> {
     final artist = (media['artist'] ?? '').toString();
     final app = (media['app'] ?? '').toString();
     final duration = (media['duration'] is num) ? (media['duration'] as num).toDouble() : 0.0;
-    var position = (media['position'] is num) ? (media['position'] as num).toDouble() : 0.0;
-    final updated = (media['updated'] is num) ? (media['updated'] as num).toDouble() : 0.0;
-    if (playing && updated > 0) {
-      position += (DateTime.now().millisecondsSinceEpoch / 1000.0 - updated).clamp(0.0, 2.5);
+    var position = conn.mediaPositionNow;
+    if (_draggingPos) {
+      position = _dragPos;
+    } else if (_pendingSeek != null) {
+      position = _pendingSeek!;
     }
-    final progress = duration > 0 ? (position / duration).clamp(0.0, 1.0) : 0.0;
+    if (duration > 0) position = position.clamp(0.0, duration);
     final hasMedia = title.isNotEmpty || (media['available'] == true && media['playing'] == true);
     final accent = scheme.primary;
     final canPlayback = conn.perm('media.playback');
+    final canSeek = conn.perm('media.seek') && media['can_seek'] == true && duration > 0 && hasMedia;
 
     Widget cover() {
       final bytes = store.getBool('media.showCover', true) ? artworkBytes(media['artwork']) : null;
@@ -551,11 +581,7 @@ class _MediaTileState extends State<_MediaTile> {
                     if (hasMedia && artist.isNotEmpty)
                       Text(artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: scheme.onSurfaceVariant)),
                     const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(child: WaveSlider(progress: progress, playing: playing, color: accent, height: 26)),
-                      ],
-                    ),
+                    _buildTileProgress(context, position, duration, canSeek, accent),
                     const SizedBox(height: 2),
                     Row(
                       children: [
@@ -596,6 +622,101 @@ class _MediaTileState extends State<_MediaTile> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildTileProgress(BuildContext context, double position, double duration, bool canSeek, Color accent) {
+    final max = duration > 0 ? duration : 1.0;
+    final value = (duration > 0 ? position : 0.0).clamp(0.0, max);
+    final showTooltip = _draggingPos || _pendingSeek != null;
+    return SizedBox(
+      height: 26,
+      child: LayoutBuilder(builder: (context, c) {
+        final frac = duration > 0 ? value / duration : 0.0;
+        const tooltipWidth = 92.0;
+        final maxLeft = c.maxWidth > tooltipWidth ? c.maxWidth - tooltipWidth : 0.0;
+        final tooltipLeft = (frac * c.maxWidth - tooltipWidth / 2)
+            .clamp(0.0, maxLeft)
+            .toDouble();
+        return Stack(
+          clipBehavior: Clip.none,
+          children: [
+            // Fixed child order keeps the Slider element alive while dragging.
+            Positioned(
+              left: tooltipLeft,
+              top: -38,
+              child: IgnorePointer(
+                child: Opacity(
+                  opacity: showTooltip ? 1.0 : 0.0,
+                  child: Container(
+                    width: tooltipWidth,
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: accent,
+                      borderRadius: BorderRadius.circular(10),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.26),
+                          blurRadius: 8,
+                          offset: const Offset(0, 3),
+                        ),
+                      ],
+                    ),
+                    child: Text(
+                      fmtDuration(position),
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              top: 0,
+              bottom: 0,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: canSeek ? () {} : null,
+                child: SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    trackHeight: 5,
+                    thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
+                    overlayShape: const RoundSliderOverlayShape(overlayRadius: 20),
+                    activeTrackColor: accent,
+                    inactiveTrackColor: accent.withValues(alpha: 0.22),
+                    thumbColor: accent,
+                    overlayColor: accent.withValues(alpha: 0.16),
+                  ),
+                  child: Slider(
+                    key: const ValueKey('tile-seek-slider'),
+                    value: value,
+                    max: max,
+                    padding: EdgeInsets.zero,
+                    onChanged: canSeek
+                        ? (v) {
+                            setState(() {
+                              _draggingPos = true;
+                              _dragPos = v;
+                            });
+                          }
+                        : null,
+                    onChangeEnd: canSeek
+                        ? (v) {
+                            setState(() {
+                              _draggingPos = false;
+                            });
+                            _seekTo(v);
+                          }
+                        : null,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      }),
     );
   }
 

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import 'store.dart';
 
@@ -32,6 +33,10 @@ class ConnectionController extends ChangeNotifier {
   Map<String, dynamic> synced = {};
   Map<String, dynamic> monitoring = {};
   Map<String, dynamic> media = {};
+  double _mediaPosBase = 0;
+  int _mediaAnchorMs = 0;
+  bool _mediaAnchorPlaying = false;
+  String _mediaAnchorTrack = '';
   Map<String, dynamic> screen = {};
   Map<String, dynamic> power = {};
   final Map<String, List<List<double>>> history = {};
@@ -50,7 +55,6 @@ class ConnectionController extends ChangeNotifier {
   bool _manual = false;
   bool _wantReconnect = false;
   int _attempt = 0;
-  bool _authInFlight = false;
 
   bool get connected => status == ConnStatus.connected;
   Map<String, dynamic> get limits => (welcome['limits'] as Map?)?.cast<String, dynamic>() ?? {};
@@ -121,10 +125,45 @@ class ConnectionController extends ChangeNotifier {
     return [];
   }
 
-  void _rememberPc(String name, String h, int p) {
+  /// Token of a specific saved PC (tokens must not leak between PCs).
+  String? tokenFor(String h, int p) {
     final list = savedPcs;
+    for (final e in list) {
+      if (e['host'] == h && e['port'] == p) {
+        final t = (e['token'] ?? '').toString();
+        if (t.isNotEmpty) return t;
+        // Migrate the legacy single global token for the last-used PC.
+        final legacy = (token ?? '').toString();
+        final last = store.getStr('connection.lastPc', store.getStr('lastPc', ''));
+        if (legacy.isNotEmpty && last == '$h:$p') {
+          e['token'] = legacy;
+          unawaited(store.put('pcs', list));
+          return legacy;
+        }
+        return null;
+      }
+    }
+    return null;
+  }
+
+  void _rememberPc(String name, String h, int p, [String? tok]) {
+    final list = savedPcs;
+    String oldToken = '';
+    for (final e in list) {
+      if (e['host'] == h && e['port'] == p) {
+        oldToken = (e['token'] ?? '').toString();
+        break;
+      }
+    }
+    final savedToken = (tok != null && tok.isNotEmpty) ? tok : oldToken;
     list.removeWhere((e) => e['host'] == h && e['port'] == p);
-    list.insert(0, {'name': name, 'host': h, 'port': p, 'last': DateTime.now().millisecondsSinceEpoch});
+    list.insert(0, {
+      'name': name,
+      'host': h,
+      'port': p,
+      'last': DateTime.now().millisecondsSinceEpoch,
+      if (savedToken.isNotEmpty) 'token': savedToken,
+    });
     store.put('pcs', list.take(10).toList());
     store.put('connection.lastPc', '$h:$p');
     store.put('lastPc', '$h:$p');
@@ -133,6 +172,7 @@ class ConnectionController extends ChangeNotifier {
   Future<void> forgetPc(String h, int p) async {
     final list = savedPcs..removeWhere((e) => e['host'] == h && e['port'] == p);
     await store.put('pcs', list);
+    if (store.getStr('connection.lastPc', '') == '$h:$p') await store.put('connection.lastPc', '');
     if (store.getStr('lastPc', '') == '$h:$p') await store.put('lastPc', '');
     notifyListeners();
   }
@@ -146,6 +186,21 @@ class ConnectionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  static const _permissionChannel = MethodChannel('remotion/permissions');
+
+  /// Ask Android 16+/17 for local network access (loopback/USB needs no prompt).
+  Future<bool> ensureLocalNetworkPermission({String? host}) async {
+    if (!Platform.isAndroid) return true;
+    if (host == '127.0.0.1' || host == 'localhost' || host == '::1') return true;
+    try {
+      final granted = await _permissionChannel.invokeMethod<bool>('ensureLocalNetwork');
+      return granted ?? true;
+    } catch (_) {
+      // Older Android versions or a missing channel: local network is not gated there.
+      return true;
+    }
+  }
+
   // ------------------------------------------------------------- connect
   Future<void> connect({
     required String h,
@@ -154,6 +209,13 @@ class ConnectionController extends ChangeNotifier {
     String? useToken,
     bool reconnect = false,
   }) async {
+    if (!await ensureLocalNetworkPermission(host: h)) {
+      lastError = 'Нет разрешения на доступ к локальной сети. Разрешите его в настройках приложения.';
+      _wantReconnect = false;
+      status = ConnStatus.disconnected;
+      notifyListeners();
+      throw StateError(lastError!);
+    }
     await _closeSocket();
     _manual = false;
     _wantReconnect = true;
@@ -165,16 +227,18 @@ class ConnectionController extends ChangeNotifier {
       lastError = null;
     }
     notifyListeners();
+    WebSocket? ws;
     try {
       final ctx = HttpClient()..connectionTimeout = const Duration(seconds: 5);
       ctx.badCertificateCallback = (cert, host, port) => true;
-      final ws = await WebSocket.connect('wss://$h:$p', customClient: ctx)
+      ws = await WebSocket.connect('wss://$h:$p', customClient: ctx)
           .timeout(const Duration(seconds: 7));
       _ws = ws;
       final completer = Completer<void>();
       _authCompleter = completer;
-      _sub = ws.listen((data) => _onData(ws, data), onDone: () => _onDone(ws), onError: (_) => _onDone(ws), cancelOnError: false);
-      final tok = useToken ?? token;
+      final sock = ws;
+      _sub = ws.listen((data) => _onData(sock, data), onDone: () => _onDone(sock), onError: (_) => _onDone(sock), cancelOnError: false);
+      final tok = (code != null && code.isNotEmpty) ? null : (useToken ?? tokenFor(h, p));
       _log('Подключение к $h:$p');
       _sendRaw({
         'type': 'hello',
@@ -189,13 +253,20 @@ class ConnectionController extends ChangeNotifier {
         if (tok != null && tok.isNotEmpty) 'token': tok,
       });
       await completer.future.timeout(const Duration(seconds: 12));
+      if (!identical(ws, _ws)) throw StateError('Соединение закрыто');
     } on TimeoutException {
+      await _abortConnect(ws);
+      if (!reconnect) _wantReconnect = false;
       lastError = 'Сервер не ответил вовремя';
-      if (status != ConnStatus.connected) status = ConnStatus.disconnected;
+      if (status != ConnStatus.connected && status != ConnStatus.reconnecting && status != ConnStatus.waitingPc) {
+        status = ConnStatus.disconnected;
+      }
       notifyListeners();
       rethrow;
     } catch (e) {
-      if (status != ConnStatus.connected) {
+      await _abortConnect(ws);
+      if (!reconnect) _wantReconnect = false;
+      if (status != ConnStatus.connected && status != ConnStatus.reconnecting && status != ConnStatus.waitingPc) {
         status = ConnStatus.disconnected;
         lastError ??= 'Не удалось подключиться к $h:$p';
       }
@@ -204,13 +275,27 @@ class ConnectionController extends ChangeNotifier {
     }
   }
 
+  Future<void> _abortConnect(WebSocket? ws) async {
+    if (ws == null || !identical(ws, _ws)) return;
+    _hb?.cancel();
+    _authCompleter = null;
+    _ws = null;
+    // Note: the auth completer is intentionally not completed here; the caller
+    // is already handling the failed connect and may have timed out.
+    await _sub?.cancel();
+    _sub = null;
+    try {
+      await ws.close();
+    } catch (_) {}
+  }
+
   Future<void> reconnectNow() async {
     if (host.isEmpty) return;
     _reconnectTimer?.cancel();
     status = ConnStatus.reconnecting;
     notifyListeners();
     try {
-      await connect(h: host, p: port, useToken: token, reconnect: true);
+      await connect(h: host, p: port, reconnect: true);
     } catch (_) {
       _scheduleReconnect();
     }
@@ -230,7 +315,6 @@ class ConnectionController extends ChangeNotifier {
 
   Future<void> _closeSocket() async {
     _hb?.cancel();
-    _authInFlight = false;
     final c = _authCompleter;
     _authCompleter = null;
     if (c != null && !c.isCompleted) c.completeError('closed');
@@ -280,7 +364,7 @@ class ConnectionController extends ChangeNotifier {
       if (_manual || !_wantReconnect) return;
       if (_ws != null) return;
       try {
-        await connect(h: host, p: port, useToken: token, reconnect: true);
+        await connect(h: host, p: port, reconnect: true);
       } catch (_) {
         _scheduleReconnect();
       }
@@ -352,7 +436,7 @@ class ConnectionController extends ChangeNotifier {
         _attempt = 0;
         lastError = null;
         _startHeartbeat();
-        _rememberPc(pcName, host, port);
+        _rememberPc(pcName, host, port, token);
         _log('Подключено к $pcName ($host:$port)');
         _notify('connection', 'Подключено', '$pcName • ${msg['server']?['os'] ?? ''}');
         _sendRaw({'type': 'subscribe', 'channels': ['monitoring', 'media', 'screen', 'power']});
@@ -365,10 +449,12 @@ class ConnectionController extends ChangeNotifier {
         final reason = (msg['reason'] ?? 'Ошибка подключения').toString();
         lastError = reason;
         _log('Ошибка авторизации: $reason');
+        // Never hammer the server with a revoked/invalid token.
+        _wantReconnect = false;
+        _manual = true;
+        _reconnectTimer?.cancel();
         if (status == ConnStatus.connected) {
           // access revoked / server restarted with reset
-          _wantReconnect = false;
-          _manual = true;
           status = ConnStatus.disconnected;
           welcome = {};
           try {
@@ -376,6 +462,7 @@ class ConnectionController extends ChangeNotifier {
           } catch (_) {}
           notifyListeners();
         } else {
+          status = ConnStatus.disconnected;
           final ac = _authCompleter;
           _authCompleter = null;
           if (ac != null && !ac.isCompleted) ac.completeError(reason);
@@ -395,7 +482,7 @@ class ConnectionController extends ChangeNotifier {
       case 'state.media':
         final d = msg['data'];
         if (d is Map) {
-          media = Map<String, dynamic>.from(d);
+          _applyMediaState(Map<String, dynamic>.from(d));
           notifyListeners();
         }
         break;
@@ -455,6 +542,43 @@ class ConnectionController extends ChangeNotifier {
     }
   }
 
+  void _applyMediaState(Map<String, dynamic> next) {
+    final playing = next['playing'] == true;
+    final raw = (next['position'] is num) ? (next['position'] as num).toDouble() : 0.0;
+    final track = '${next['app_id']}|${next['title']}|${next['artist']}|${next['album']}';
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    double predicted = _mediaPosBase;
+    if (_mediaAnchorPlaying && _mediaAnchorMs > 0 && playing) {
+      predicted += (nowMs - _mediaAnchorMs) / 1000.0;
+    }
+    final reanchor = _mediaAnchorMs == 0 ||
+        playing != _mediaAnchorPlaying ||
+        track != _mediaAnchorTrack ||
+        !playing ||
+        (raw - predicted).abs() > 0.5;
+    if (reanchor) {
+      _mediaPosBase = raw;
+      _mediaAnchorMs = nowMs;
+      _mediaAnchorPlaying = playing;
+      _mediaAnchorTrack = track;
+    }
+    media = next;
+  }
+
+  /// Current playback position, extrapolated locally from the last server anchor.
+  /// This avoids jumps caused by PC/phone clock skew and irregular updates.
+  double get mediaPositionNow {
+    var pos = _mediaPosBase;
+    final playing = media['playing'] == true;
+    if (playing && _mediaAnchorPlaying && _mediaAnchorMs > 0) {
+      final elapsed = (DateTime.now().millisecondsSinceEpoch - _mediaAnchorMs) / 1000.0;
+      if (elapsed > 0) pos += elapsed;
+    }
+    final dur = media['duration'];
+    if (dur is num && dur > 0) pos = pos.clamp(0.0, dur.toDouble());
+    return pos < 0 ? 0.0 : pos;
+  }
+
   void _appendHistory(Map<String, dynamic> m) {
     final flat = m['flat'];
     final ts = (m['ts'] is num) ? (m['ts'] as num).toDouble() / 1000.0 : DateTime.now().millisecondsSinceEpoch / 1000.0;
@@ -504,6 +628,12 @@ class ConnectionController extends ChangeNotifier {
 
   Future<List<Map<String, dynamic>>> discover({int port = 47800, Duration wait = const Duration(seconds: 3)}) async {
     final results = <String, Map<String, dynamic>>{};
+    if (!await ensureLocalNetworkPermission()) {
+      lastError = 'Нет разрешения на доступ к локальной сети. Разрешите его в настройках приложения.';
+      notifyListeners();
+      return results.values.toList();
+    }
+    lastError = null;
     RawDatagramSocket? socket;
     try {
       socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
@@ -535,16 +665,21 @@ class ConnectionController extends ChangeNotifier {
           for (final a in i.addresses)
             if (a.rawAddress.length == 4) _broadcastOf(a),
       ];
+      final uniqueTargets = <String, InternetAddress>{
+        for (final t in targets) t.address: t,
+      }.values.toList();
       for (var k = 0; k < 3; k++) {
-        for (final t in targets) {
+        for (final t in uniqueTargets) {
           try {
             socket.send(probe, t, port);
           } catch (_) {}
         }
-        await Future.delayed(const Duration(milliseconds: 500));
+        await Future.delayed(const Duration(milliseconds: 250));
       }
       await Future.delayed(wait);
     } catch (_) {
+      lastError = 'Не удалось выполнить поиск ПК в сети';
+      notifyListeners();
     } finally {
       socket?.close();
     }

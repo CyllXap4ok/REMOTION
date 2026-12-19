@@ -14,6 +14,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlencode
 
 from . import PROTOCOL_VERSION, __version__
 from .config import ConfigStore, deep_merge
@@ -126,8 +127,14 @@ class RemotionServer:
         return self.profile()["network"].get("pc_name") or socket.gethostname()
 
     def qr_payload(self) -> str:
-        code = self.pairing.code
-        return f"remotion://pair?host={self.ip}&port={self.port}&code={code}&name={self.pc_name()}&protocol={PROTOCOL_VERSION}"
+        params = {
+            "host": self.ip,
+            "port": self.port,
+            "code": self.pairing.code,
+            "name": self.pc_name(),
+            "protocol": PROTOCOL_VERSION,
+        }
+        return "remotion://pair?" + urlencode(params)
 
     # --------------------------------------------------------- permissions
     def resolve_permissions(self, device_id: str | None) -> tuple[dict, bool]:
@@ -472,7 +479,7 @@ class RemotionServer:
                 asyncio.create_task(run_power())
                 return
             ok, err = await loop.run_in_executor(None, lambda: self.power.handle(msg, client.device_name))
-            await ack(ok, err if not ok else err, None)
+            await ack(ok, "" if ok else err)
             state = self.power.state()
             await self.broadcast({"type": "state.power", "data": state}, channel="power")
             return
@@ -623,18 +630,24 @@ class RemotionServer:
 
     async def state_loop(self):
         last_media_hash = None
+        last_media_revision = None
         last_screen = 0.0
         while not self._stop.is_set():
             try:
                 authed = [c for c in self.clients if c.authenticated]
                 if authed:
                     media_state = await self.media.snapshot()
-                    h = hash(json.dumps({k: v for k, v in media_state.items() if k not in ("updated", "artwork", "position")}, sort_keys=True, default=str))
+                    h = hash(json.dumps({k: v for k, v in media_state.items() if k not in ("updated", "artwork", "position", "revision")}, sort_keys=True, default=str))
+                    rev = media_state.get("revision")
+                    # Push on actual media changes (track/status/volume and real
+                    # timeline updates), not on a blind fixed-rate tick. The app
+                    # advances position locally from the last anchor.
+                    push_media = h != last_media_hash or rev != last_media_revision
                     for c in authed:
-                        if "media" in c.subscribed:
-                            if h != last_media_hash or True:
-                                await c.send({"type": "state.media", "data": media_state})
+                        if "media" in c.subscribed and push_media:
+                            await c.send({"type": "state.media", "data": media_state})
                     last_media_hash = h
+                    last_media_revision = rev
                     now = time.time()
                     if now - last_screen >= 1.5:
                         screen_state = await self._screen_call(self.screen.snapshot)
@@ -702,6 +715,16 @@ class RemotionServer:
         self.log_line("info", f"Сервер слушает wss://{self.ip}:{self.port} (TLS)")
         if self.ip == "127.0.0.1":
             self.log_line("warn", "Не найден сетевой интерфейс локальной сети — телефон сможет подключиться только через USB/проброс")
+        try:
+            from . import firewall
+            if not firewall.rules_present(self.port, self.discovery_port):
+                self.log_line(
+                    "warn",
+                    f"В брандмауэре Windows нет разрешающих правил для TCP {self.port} и UDP {self.discovery_port}. "
+                    "Откройте окно сервера и нажмите «Открыть порт в брандмауэре» или разрешите доступ при запросе Windows.",
+                )
+        except Exception:
+            pass
         await self.start_discovery()
         self._tasks = [asyncio.create_task(self.monitor_loop()), asyncio.create_task(self.state_loop()),
                        asyncio.create_task(self.code_loop())]
@@ -724,6 +747,10 @@ class RemotionServer:
             pass
         self.input.release_all()
         self.gamepad.release_all()
+        try:
+            self.monitoring.close()
+        except Exception:
+            pass
 
     async def run_forever(self):
         await self.start()
