@@ -1,0 +1,24 @@
+# Flutter / Dart
+app/build/
+app/.dart_tool/
+app/.flutter-plugins-dependencies
+app/android/.gradle/
+app/android/local.properties
+app/ios/Pods/
+app/ios/.symlinks/
+.idea/
+*.iml
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+server/build/
+server/dist/
+server/data/
+server/*.spec
+
+# Build outputs / local release binaries (uploaded as GitHub Release assets)
+dist/
+releases/*.exe
+releases/*.apk
