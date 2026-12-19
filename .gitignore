@@ -22,3 +22,4 @@ server/*.spec
 dist/
 releases/*.exe
 releases/*.apk
+releases/*.ipa
