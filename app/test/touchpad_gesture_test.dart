@@ -44,17 +44,85 @@ void main() {
     await app.store.load();
   });
 
-  testWidgets('single tap sends one left click after a short delay', (tester) async {
+  testWidgets('single tap sends one left click after the configured tap delay', (tester) async {
     final rec = await pumpTouchpad(tester);
     final g = await tester.startGesture(const Offset(190, 300));
     await g.up();
     await tester.pump(const Duration(milliseconds: 60));
     expect(rec.mouse, isEmpty, reason: 'click waits briefly for a possible second tap');
     await tester.pump(const Duration(milliseconds: 100));
+    expect(rec.mouse, isEmpty, reason: 'default delay is 175 ms, not a hardcoded 120 ms');
+    await tester.pump(const Duration(milliseconds: 40));
     final clicks = rec.mouse.where((m) => m['action'] == 'click').toList();
     expect(clicks.length, 1);
     expect(clicks.first['count'], 1);
     expect(clicks.first['button'], 'left');
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('tap delay follows touchpad.maxTapMs setting', (tester) async {
+    final rec = await pumpTouchpad(tester);
+    await app.store.put('touchpad.maxTapMs', 60);
+    final g = await tester.startGesture(const Offset(190, 300));
+    await g.up();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(rec.mouse, isEmpty, reason: 'click must wait for the configured timer');
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(rec.mouse.where((m) => m['action'] == 'click').length, 1);
+    await app.store.put('touchpad.maxTapMs', 175);
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('second tap after the timer expired is an independent tap, not a gesture', (tester) async {
+    final rec = await pumpTouchpad(tester);
+    final g1 = await tester.startGesture(const Offset(190, 300));
+    await g1.up();
+    await tester.pump(const Duration(milliseconds: 220)); // timer expired, single click sent
+    final firstClicks = rec.mouse.where((m) => m['action'] == 'click').toList();
+    expect(firstClicks.length, 1);
+    expect(firstClicks.first['count'], 1);
+
+    // second quick touch after the window: must not become double tap + drag
+    final g2 = await tester.startGesture(const Offset(190, 302));
+    await g2.moveBy(const Offset(-14, 0));
+    await tester.pump(const Duration(milliseconds: 20));
+    await g2.moveBy(const Offset(-20, -6));
+    await tester.pump(const Duration(milliseconds: 20));
+    await g2.up();
+    await tester.pump(const Duration(milliseconds: 220));
+
+    expect(rec.mouse.where((m) => m['action'] == 'down' && m['button'] == 'left'), isEmpty,
+        reason: 'no drag without a second tap inside the timer window: ${rec.mouse}');
+    expect(rec.mouse.where((m) => m['action'] == 'click').length, 1,
+        reason: 'a moved touch outside the window is pointer motion, not a click');
+
+    // and a plain tap after the window is a new separate single click (not count: 2)
+    final g3 = await tester.startGesture(const Offset(190, 300));
+    await g3.up();
+    await tester.pump(const Duration(milliseconds: 220));
+    final clicks = rec.mouse.where((m) => m['action'] == 'click').toList();
+    expect(clicks.length, 2);
+    expect(clicks.every((m) => m['count'] == 1), isTrue, reason: 'separate single clicks: $clicks');
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('two-finger tap inside the tap window still sends the single left click', (tester) async {
+    final rec = await pumpTouchpad(tester);
+    final g1 = await tester.startGesture(const Offset(190, 300));
+    await g1.up();
+    await tester.pump(const Duration(milliseconds: 40)); // window is still open
+    final a = await tester.startGesture(const Offset(150, 400), pointer: 2);
+    final b = await tester.startGesture(const Offset(230, 400), pointer: 3);
+    await tester.pump(const Duration(milliseconds: 16));
+    await a.up();
+    await b.up();
+    await tester.pump(const Duration(milliseconds: 250));
+    final clicks = rec.mouse.where((m) => m['action'] == 'click').toList();
+    final left = clicks.where((m) => m['button'] == 'left').toList();
+    final right = clicks.where((m) => m['button'] == 'right').toList();
+    expect(left.length, 1, reason: 'pending single click must not be suppressed: $clicks');
+    expect(left.first['count'], 1);
+    expect(right.length, 1, reason: 'two-finger tap is a right click: $clicks');
     await tester.pump(const Duration(seconds: 1));
   });
 

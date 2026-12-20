@@ -21,7 +21,6 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
   Size _size = Size.zero;
   DateTime _downTime = DateTime.now();
   Offset _downPos = Offset.zero;
-  DateTime _lastTapTime = DateTime.fromMillisecondsSinceEpoch(0);
   Offset _lastTapPos = Offset.zero;
   DateTime? _twoStart;
   Offset _lastMid2 = Offset.zero;
@@ -38,11 +37,14 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
   bool _multiUsed = false;
   bool _twoMoved = false;
   bool _threeTriggered = false;
-  // single tap is delivered after a short delay so a following tap can turn
-  // into double-tap / double-tap-drag without a stray click
+  // Ожидание второго действия: одиночный клик уходит только по истечении
+  // таймера touchpad.maxTapMs (настройка «Задержка одиночного клика»).
+  // Пока таймер идёт, второе касание рядом превращает тап в двойной тап /
+  // двойной тап с перетаскиванием. _tapPending — одиночный клик ещё должен
+  // уйти: таймер идёт либо второй тап уже начался и ещё не решил, станет ли
+  // он двойным тапом или перетаскиванием.
   Timer? _tapTimer;
-  bool _tapClickSent = false;
-  bool _prevClickSent = false;
+  bool _tapPending = false;
   double _pendingDx = 0, _pendingDy = 0;
   Timer? _flushTimer;
   Timer? _edgeTimer;
@@ -133,6 +135,27 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
     _pendingDy += delta.dy * f;
   }
 
+  int _maxTapMs() => store.getInt('touchpad.maxTapMs', 175).clamp(50, 175);
+
+  /// Таймер ожидания второго действия: если в течение maxTapMs не начнётся
+  /// второе касание, отложенный одиночный клик уходит на ПК.
+  void _scheduleSingleClick() {
+    _tapTimer?.cancel();
+    _tapTimer = Timer(Duration(milliseconds: _maxTapMs()), () {
+      _tapTimer = null;
+      _sendPendingSingleClick();
+    });
+  }
+
+  void _sendPendingSingleClick() {
+    _tapTimer?.cancel();
+    _tapTimer = null;
+    if (!_tapPending) return;
+    _tapPending = false;
+    _mouse({'action': 'click', 'button': 'left', 'count': 1});
+    _haptic();
+  }
+
   // -------------------------------------------------------------- pointer
   double _avgX() => _ptrs.values.isEmpty ? 0 : _ptrs.values.map((e) => e.dx).reduce((a, b) => a + b) / _ptrs.length;
 
@@ -148,14 +171,19 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
       _dragActive = false;
       _downTime = DateTime.now();
       _downPos = e.localPosition;
-      final dt = DateTime.now().difference(_lastTapTime).inMilliseconds;
-      final isSecondTap = !_multiUsed && dt >= 0 && dt < 420 && (e.localPosition - _lastTapPos).distance < 80;
+      // Окно второго тапа — время работы таймера одиночного клика (maxTapMs).
+      final windowOpen = _tapPending && _tapTimer != null;
+      final isSecondTap = windowOpen && (e.localPosition - _lastTapPos).distance < 80;
       _pendingDragCandidate = isSecondTap;
       if (isSecondTap) {
-        // запоминаем, успел ли уйти клик первого тапа, и отменяем отложенный клик
-        _prevClickSent = _tapClickSent;
-        _tapTimer?.cancel();
+        // Второй тап внутри окна: отложенный одиночный клик отменяется —
+        // вместо него будет двойной тап или перетаскивание.
+        _tapTimer!.cancel();
         _tapTimer = null;
+      } else if (windowOpen) {
+        // Касание в стороне от первого тапа — вторым тапом не считается,
+        // прежний одиночный клик уходит сразу.
+        _sendPendingSingleClick();
       }
       _multiUsed = false;
       _threeTriggered = false;
@@ -163,6 +191,12 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
       _multiUsed = true;
       _pendingDragCandidate = false;
       if (n == 2) {
+        if (_tapPending) {
+          // В окне ожидания начался двухпальцевый жест (ПКМ): одиночный клик
+          // первого тапа не подавляем и отправляем сразу, чтобы он пришёл
+          // на ПК раньше ПКМ.
+          _sendPendingSingleClick();
+        }
         _twoMoved = false;
         _twoMode = 'none';
         _twoStart = DateTime.now();
@@ -195,6 +229,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
         _pendingDragCandidate = false;
         _dragActive = true;
         _singleMoved = true;
+        _tapPending = false; // одиночный клик поглощён жестом перетаскивания
         _mouse({'action': 'down', 'button': 'left'});
         _queueMove(e.localPosition - prev);
         _haptic();
@@ -265,44 +300,39 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
       _stopEdge();
       _flush();
       final dur = DateTime.now().difference(_downTime).inMilliseconds;
-      final maxTap = store.getInt('touchpad.maxTapMs', 175).clamp(50, 175);
+      final maxTap = _maxTapMs();
       // Касание без сдвига дольше этого времени тапом не считается
       // (клик при этом уходит сразу при отпускании, задержка ~0 мс <= 175 мс).
       final tapLimit = 260 + maxTap;
       if (_dragActive) {
         _mouse({'action': 'up', 'button': 'left'});
         _dragActive = false;
+        _tapPending = false;
       } else if (_multiUsed) {
         if (_twoStart != null && !_twoMoved && !_threeTriggered &&
             DateTime.now().difference(_twoStart!).inMilliseconds < 420) {
           _mouse({'action': 'click', 'button': 'right', 'count': 1});
           _haptic(true);
         }
-      } else if (_pendingDragCandidate && !_singleMoved && dur <= 600) {
-        // Второй быстрый тап без сдвига. Если клик первого тапа ещё не ушёл —
-        // отправляем оба клика сразу; если уже ушёл — отправляем второй,
-        // и Windows сам распознаёт двойной клик.
-        _tapTimer?.cancel();
-        _tapTimer = null;
-        _mouse({'action': 'click', 'button': 'left', 'count': _prevClickSent ? 1 : 2});
-        _haptic();
-        _lastTapTime = DateTime.fromMillisecondsSinceEpoch(0);
+      } else if (_pendingDragCandidate) {
+        // Второй тап начался внутри окна таймера (отложенный клик отменён).
         _pendingDragCandidate = false;
-        _tapClickSent = false;
-      } else if (!_singleMoved && dur <= tapLimit) {
-        // Одиночный тап: запоминаем время/место для возможного второго тапа,
-        // а сам клик отправляем через 120 мс (<= 175 мс), если второго тапа нет.
-        _lastTapTime = DateTime.now();
-        _lastTapPos = e.localPosition;
-        _tapClickSent = false;
-        _tapTimer?.cancel();
-        _tapTimer = Timer(const Duration(milliseconds: 120), () {
-          _tapTimer = null;
-          if (_dragActive || _multiUsed || _ptrs.isNotEmpty) return;
-          _tapClickSent = true;
-          _mouse({'action': 'click', 'button': 'left', 'count': 1});
+        if (!_singleMoved && dur <= 600) {
+          // Второй тап без сдвига — двойной клик.
+          _tapPending = false;
+          _mouse({'action': 'click', 'button': 'left', 'count': 2});
           _haptic();
-        });
+        } else if (_tapPending) {
+          // Второе касание оказалось долгим удержанием без движения —
+          // отложенный одиночный клик первого тапа не теряем.
+          _sendPendingSingleClick();
+        }
+      } else if (!_singleMoved && dur <= tapLimit) {
+        // Одиночный тап: клик уйдёт по истечении таймера maxTapMs, если
+        // второго касания в окне не будет. Пока окно открыто, таймер — оно и есть.
+        _lastTapPos = e.localPosition;
+        _tapPending = true;
+        _scheduleSingleClick();
       }
       _resetGesture();
     } else if (n == 1) {
@@ -318,7 +348,6 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
       _dragActive = false;
       _pendingDragCandidate = false;
       _downPos = _ptrs.values.first;
-      _lastTapTime = DateTime.fromMillisecondsSinceEpoch(0);
     }
   }
 
@@ -326,8 +355,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
     _ptrs.remove(e.pointer);
     if (_ptrs.isEmpty) {
       _stopEdge();
-      _tapTimer?.cancel();
-      _tapTimer = null;
+      if (_tapPending) _sendPendingSingleClick();
       if (_dragActive) {
         _mouse({'action': 'up', 'button': 'left'});
         _dragActive = false;
