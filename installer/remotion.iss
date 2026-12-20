@@ -1,8 +1,8 @@
 ﻿; Inno Setup script for REMOTION Server
-; Build: ISCC.exe remotion.iss   (output -> E:\Projects\Remotion\dist\REMOTION-Server-Setup-1.0.0.exe)
+; Build: ISCC.exe remotion.iss   (output -> E:\Projects\Remotion\dist\REMOTION-Server-Setup-1.0.1.exe)
 
 #define MyAppName "REMOTION Server"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "REMOTION"
 #define MyAppExeName "REMOTION-Server.exe"
 #define SourceExe "E:\Projects\Remotion\server\dist\REMOTION-Server.exe"
@@ -19,7 +19,7 @@ DefaultGroupName=REMOTION
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 OutputDir=E:\Projects\Remotion\dist
-OutputBaseFilename=REMOTION-Server-Setup-1.0.0
+OutputBaseFilename=REMOTION-Server-Setup-1.0.1
 SetupIconFile={#IconFile}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
@@ -28,7 +28,7 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
-VersionInfoVersion=1.0.0.0
+VersionInfoVersion=1.0.1.0
 VersionInfoProductName=REMOTION Server
 VersionInfoDescription=REMOTION Server - управление ПК с телефона (Android/iOS)
 UninstallDisplayName=REMOTION Server

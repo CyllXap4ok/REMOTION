@@ -13,7 +13,7 @@ import '../widgets/settings_widgets.dart';
 import 'connect_screen.dart';
 import 'gamepad_editor_screen.dart';
 
-const String kAppVersion = '1.0.0';
+const String kAppVersion = '1.0.1';
 
 class _Group {
   final String id;

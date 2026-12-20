@@ -36,4 +36,4 @@ $iscc = @(
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) не найден" }
 & $iscc (Join-Path $PSScriptRoot "remotion.iss")
-Write-Host "Готово: $root\dist\REMOTION-Server-Setup-1.0.0.exe"
+Write-Host "Готово: $root\dist\REMOTION-Server-Setup-1.0.1.exe"

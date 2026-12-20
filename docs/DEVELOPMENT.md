@@ -25,7 +25,7 @@ E:\Projects\Remotion
 │   └── tests\
 │       └── test_protocol.py     сквозной тест протокола по TLS (33 проверки)
 ├── installer\         remotion.iss (Inno Setup) и build_release.ps1 — сборка exe + установщика
-├── dist\              REMOTION-Server-Setup-1.0.0.exe — готовый установщик сервера
+├── dist\              REMOTION-Server-Setup-1.0.1.exe — готовый установщик сервера
 ├── app\               приложение Flutter (Android + iOS)
     └── lib\
         ├── main.dart, app.dart
@@ -40,7 +40,7 @@ E:\Projects\Remotion
 
 ### Установщик и EXE (рекомендуется)
 
-`dist\REMOTION-Server-Setup-1.0.0.exe` — установщик (Inno Setup, ~51 МБ, с правами
+`dist\REMOTION-Server-Setup-1.0.1.exe` — установщик (Inno Setup, ~51 МБ, с правами
 администратора, ставится в `%LOCALAPPDATA%\Programs\REMOTION`):
 ярлык в меню «Пуск», при желании — значок на рабочем столе и автозапуск при
 входе в Windows (задача планировщика с наивысшими правами «Запускать REMOTION
@@ -216,7 +216,7 @@ flutter install -d <device>
   стрелок, триггеры L2/L1 и R2/R1 опущены ниже ленты профилей, стики L/R
   опущены (новый скриншот `docs/screenshots/12_gamepad.png`).
 - **EXE + установщик + трей**: `server\dist\REMOTION-Server.exe` собран
-  PyInstaller (onefile, windowed, 42,9 МБ), `dist\REMOTION-Server-Setup-1.0.0.exe`
+  PyInstaller (onefile, windowed, 42,9 МБ), `dist\REMOTION-Server-Setup-1.0.1.exe`
   — установщик Inno Setup (44,3 МБ). Проверено: тихая установка в
   `%LOCALAPPDATA%\Programs\REMOTION`, ярлыки в «Пуск» (и «Удалить»), запись в
   «Установка и удаление программ», запуск установленного exe, окно с QR-кодом,

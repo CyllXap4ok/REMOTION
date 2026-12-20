@@ -82,13 +82,13 @@
 
 Установка очень простая — подробности в [`releases/README.md`](releases/README.md):
 
-1. Скачайте `REMOTION-Server-Setup-1.0.0.exe` из раздела **Releases** и
+1. Скачайте `REMOTION-Server-Setup-1.0.1.exe` из раздела **Releases** и
    установите сервер на ПК (права администратора не нужны).
-2. Установите `REMOTION-1.0.0-android.apk` на телефон.
+2. Установите `REMOTION-1.0.1-android.apk` на телефон.
 3. Запустите сервер (значок появится в трее), откройте приложение и
    отсканируйте QR-код из окна сервера — или введите адрес и код вручную.
 
-**iPhone (iOS 15+):** скачайте из Releases `REMOTION-1.0.0-ios-unsigned.ipa` и
+**iPhone (iOS 15+):** скачайте из Releases `REMOTION-1.0.1-ios-unsigned.ipa` и
 подпишите его своим Apple ID через Sideloadly / AltStore / Xcode (Apple не
 разрешает устанавливать неподписанные приложения; бесплатный Apple ID —
 подпись на 7 дней). Подробнее — в `releases/README.md`.
